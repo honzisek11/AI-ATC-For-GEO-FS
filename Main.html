@@ -1,0 +1,445 @@
+(async function() {
+    'use strict';
+
+    async function loadScript(src) {
+        return new Promise((resolve, reject) => {
+            const existing = [...document.scripts].find(s => s.src === src);
+            if (existing) {
+                resolve();
+                return;
+            }
+            const script = document.createElement('script');
+            script.src = src;
+            script.onload = resolve;
+            script.onerror = reject;
+            document.head.appendChild(script);
+        });
+    }
+
+    async function loadCSS(href) {
+        return new Promise((resolve, reject) => {
+            const existing = [...document.querySelectorAll('link[rel="stylesheet"]')].find(l => l.href === href);
+            if (existing) {
+                resolve();
+                return;
+            }
+            const link = document.createElement('link');
+            link.href = href;
+            link.rel = 'stylesheet';
+            link.onload = resolve;
+            link.onerror = reject;
+            document.head.appendChild(link);
+        });
+    }
+
+    await loadScript('https://js.puter.com/v2/');
+    await loadScript('https://cdn.jsdelivr.net/gh/avramovic/geofs-ai-atc@master/vanilla-notify.min.js');
+    await loadCSS('https://cdn.jsdelivr.net/gh/avramovic/geofs-ai-atc@master/vanilla-notify.css');
+
+    const ATC_LANGUAGE = 'en-US';
+
+    let airports;
+    {
+        const res = await fetch('https://raw.githubusercontent.com/avramovic/geofs-ai-atc/master/airports.json');
+        airports = await res.json();
+    }
+
+    const radiostatic = new Audio('https://raw.githubusercontent.com/avramovic/geofs-ai-atc/master/radio-static.mp3');
+    radiostatic.loop = false;
+
+    let tunedInAtc;
+    let controllers = {};
+    let context = {};
+    let oldNearest = null;
+
+    const observer = new MutationObserver(() => {
+        const menuList = document.querySelector('div.geofs-ui-bottom');
+
+        if (menuList && !menuList.querySelector('.geofs-atc-icon')) {
+            const micIcon = document.createElement('i');
+            micIcon.className = 'material-icons';
+            micIcon.innerText = 'headset_mic';
+
+            const knobIcon = document.createElement('i');
+            knobIcon.className = 'material-icons';
+            knobIcon.innerText = 'radio';
+
+            const tuneInButton = document.createElement('button');
+            tuneInButton.className = 'mdl-button mdl-js-button mdl-button--icon geofs-f-standard-ui geofs-tunein-icon';
+            tuneInButton.title = "Click to set ATC frequency.";
+
+            tuneInButton.addEventListener('click', () => {
+                const nearestAp = findNearestAirport();
+                let apCode = prompt('Enter airport ICAO code', nearestAp.code);
+                if (apCode == null || apCode === '') {
+                    error('You cancelled the dialog.');
+                    return;
+                }
+
+                apCode = apCode.toUpperCase();
+                if (typeof window.geofs.mainAirportList[apCode] === 'undefined') {
+                    error('Airport with code ' + apCode + ' can not be found!');
+                    return;
+                }
+
+                tunedInAtc = apCode;
+                initController(apCode);
+                info('Your radio is now tuned to ' + apCode + ' frequency. You will now talk to them.');
+            });
+
+            const atcButton = document.createElement('button');
+            atcButton.className = 'mdl-button mdl-js-button mdl-button--icon geofs-f-standard-ui geofs-atc-icon';
+            atcButton.title = "Click to talk to the ATC. Ctrl+click for text input.";
+
+            atcButton.addEventListener('click', (e) => {
+                if (typeof tunedInAtc === 'undefined') {
+                    error("No frequency set. Click the radio icon first!");
+                    return;
+                }
+
+                if (e.ctrlKey || e.metaKey) {
+                    const pilotMsg = prompt("Please enter your message to the ATC:");
+                    if (pilotMsg != null && pilotMsg !== "") {
+                        callAtc(pilotMsg);
+                    } else {
+                        error("You cancelled the dialog");
+                    }
+                    return;
+                }
+
+                navigator.mediaDevices.getUserMedia({ audio: true });
+                const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+                const recognition = new SpeechRecognition();
+                recognition.continuous = false;
+                recognition.lang = ATC_LANGUAGE;
+                recognition.interimResults = false;
+                recognition.maxAlternatives = 1;
+                recognition.start();
+
+                recognition.onresult = (event) => {
+                    const pilotMsg = event.results[event.results.length - 1][0].transcript;
+                    if (pilotMsg) {
+                        callAtc(pilotMsg);
+                    } else {
+                        error("No speech recognized.");
+                    }
+                    recognition.stop();
+                };
+
+                recognition.onerror = (event) => {
+                    error('Speech recognition error: ' + event.error);
+                };
+            });
+
+            atcButton.appendChild(micIcon);
+            tuneInButton.appendChild(knobIcon);
+
+            menuList.appendChild(tuneInButton);
+            menuList.appendChild(atcButton);
+        }
+    });
+
+    observer.observe(document.body, { childList: true, subtree: true });
+
+    function haversine(lat1, lon1, lat2, lon2) {
+        const R = 6371;
+        const toRad = (deg) => deg * (Math.PI / 180);
+        const dLat = toRad(lat2 - lat1);
+        const dLon = toRad(lon2 - lon1);
+
+        const a =
+            Math.sin(dLat / 2) ** 2 +
+            Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) *
+            Math.sin(dLon / 2) ** 2;
+
+        const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+        return (R * c) / 1.852;
+    }
+
+    function calculateBearing(lat1, lon1, lat2, lon2) {
+        const toRadians = (deg) => deg * (Math.PI / 180);
+        const toDegrees = (rad) => rad * (180 / Math.PI);
+
+        const dLon = toRadians(lon2 - lon1);
+        const y = Math.sin(dLon) * Math.cos(toRadians(lat2));
+        const x = Math.cos(toRadians(lat1)) * Math.sin(toRadians(lat2)) -
+            Math.sin(toRadians(lat1)) * Math.cos(toRadians(lat2)) * Math.cos(dLon);
+
+        return (toDegrees(Math.atan2(y, x)) + 360) % 360;
+    }
+
+    function getRelativeDirection(airportLat, airportLon, airplaneLat, airplaneLon) {
+        const bearing = calculateBearing(airportLat, airportLon, airplaneLat, airplaneLon);
+
+        if (bearing >= 337.5 || bearing < 22.5) return "north";
+        if (bearing >= 22.5 && bearing < 67.5) return "northeast";
+        if (bearing >= 67.5 && bearing < 112.5) return "east";
+        if (bearing >= 112.5 && bearing < 157.5) return "southeast";
+        if (bearing >= 157.5 && bearing < 202.5) return "south";
+        if (bearing >= 202.5 && bearing < 247.5) return "southwest";
+        if (bearing >= 247.5 && bearing < 292.5) return "west";
+        return "northwest";
+    }
+
+    function findNearestAirport() {
+        let nearestAirport = null;
+        let minDistance = Infinity;
+
+        for (const apCode in window.geofs.mainAirportList) {
+            const distance = findAirportDistance(apCode);
+            if (distance < minDistance) {
+                minDistance = distance;
+                nearestAirport = { code: apCode, distance };
+            }
+        }
+        return nearestAirport;
+    }
+
+    function findAirportDistance(code) {
+        const aircraftPosition = {
+            lat: window.geofs.aircraft.instance.lastLlaLocation[0],
+            lon: window.geofs.aircraft.instance.lastLlaLocation[1],
+        };
+
+        const ap = window.geofs.mainAirportList[code];
+
+        return haversine(
+            aircraftPosition.lat,
+            aircraftPosition.lon,
+            ap[0],
+            ap[1]
+        );
+    }
+
+    function initController(apCode) {
+        controllers[apCode] = controllers[apCode] || null;
+
+        if (controllers[apCode] == null) {
+            const date = new Date().toISOString().split('T')[0];
+            fetch('https://randomuser.me/api/?gender=male&seed=' + apCode + '-' + date)
+                .then(r => r.json())
+                .then(json => {
+                    controllers[apCode] = json.results[0];
+                })
+                .catch(() => {
+                    controllers[apCode] = null;
+                });
+        }
+    }
+
+    function error(msg) {
+        vNotify.error({ text: msg, title: 'Error', visibleDuration: 10000 });
+    }
+
+    function info(msg, title = 'Information') {
+        vNotify.info({ text: msg, title, visibleDuration: 10000 });
+    }
+
+    function atcSpeak(text) {
+        const synth = window.speechSynthesis;
+        const voices = synth.getVoices();
+        const toSpeak = new SpeechSynthesisUtterance(text);
+
+        const englishVoice =
+            voices.find(v => v.lang === 'en-US') ||
+            voices.find(v => v.lang === 'en-GB') ||
+            voices.find(v => v.lang?.toLowerCase().startsWith('en'));
+
+        if (englishVoice) toSpeak.voice = englishVoice;
+        toSpeak.lang = ATC_LANGUAGE;
+        synth.speak(toSpeak);
+    }
+
+    function atcMessage(text, airport_code) {
+        vNotify.warning({
+            text,
+            title: airport_code + ' ATC',
+            visibleDuration: 20000
+        });
+        atcSpeak(text);
+    }
+
+    function pilotMessage(text) {
+        const user = window.geofs.userRecord;
+        const airplane = window.geofs.aircraft.instance.aircraftRecord;
+        const callsign = user.id ? user.callsign : "Foo";
+
+        vNotify.success({
+            text,
+            title: airplane.name + ': ' + callsign,
+            visibleDuration: 10000
+        });
+    }
+
+    function isOnGround() {
+        return window.geofs.animation.values.groundContact === 1;
+    }
+
+    function seaAltitude() {
+        return window.geofs.animation.values.altitude;
+    }
+
+    function groundAltitude() {
+        return Math.max(
+            seaAltitude() - window.geofs.animation.values.groundElevationFeet - 50,
+            0
+        );
+    }
+
+    function getPilotInfo(today) {
+        const user = window.geofs.userRecord;
+        if (user.id) {
+            return {
+                callsign: user.callsign,
+                name: user.firstname + ' ' + user.lastname,
+                licensed_at: user.created
+            };
+        }
+        return {
+            callsign: 'Foo',
+            name: 'not known',
+            licensed_at: today
+        };
+    }
+
+    setInterval(function() {
+        const airport = findNearestAirport();
+        const airportMeta = airports[airport.code];
+
+        if (oldNearest !== airport.code) {
+            const apName = airportMeta ? airportMeta.name + ' (' + airport.code + ')' : airport.code;
+            info('You are now in range of ' + apName + '. Tune frequency to <b>' + airport.code + '</b>.');
+            oldNearest = airport.code;
+            initController(airport.code);
+        }
+    }, 500);
+
+    function callAtc(pilotMsg) {
+        const airport = {
+            distance: findAirportDistance(tunedInAtc),
+            code: tunedInAtc,
+        };
+
+        const date = new Date().toISOString().split('T')[0];
+        const time = window.geofs.animation.values.hours + ':' + window.geofs.animation.values.minutes;
+        const controller = controllers[airport.code];
+        const pilot = getPilotInfo(date);
+
+        if (!controller) {
+            radiostatic.play();
+            info('ATC not available yet, try again.');
+            initController(airport.code);
+            return;
+        }
+
+        if (airport.distance > 50) {
+            radiostatic.play();
+            error('Frequency out of range.');
+            return;
+        }
+
+        const airportPosition = {
+            lat: window.geofs.mainAirportList[airport.code][0],
+            lon: window.geofs.mainAirportList[airport.code][1]
+        };
+
+        const airplane = window.geofs.aircraft.instance.aircraftRecord;
+        const aircraftPosition = {
+            lat: window.geofs.aircraft.instance.lastLlaLocation[0],
+            lon: window.geofs.aircraft.instance.lastLlaLocation[1],
+        };
+
+        const airportMeta = airports[airport.code];
+        const apName = airportMeta ? airportMeta.name + ' (' + airport.code + ')' : airport.code;
+
+        const onGround = isOnGround() ? 'on the ground' : 'in the air';
+
+        let distanceText;
+        if (airport.distance > 1) {
+            const relativeDirection = getRelativeDirection(
+                airportPosition.lat,
+                airportPosition.lon,
+                aircraftPosition.lat,
+                aircraftPosition.lon
+            );
+            distanceText = airport.distance.toFixed(1) + ' nautical miles ' + relativeDirection + ' of the airport';
+        } else if (isOnGround()) {
+            distanceText = 'at the airport';
+        } else {
+            distanceText = 'over the airport';
+        }
+
+        let positionRole;
+        if (isOnGround()) {
+            positionRole = 'ground';
+        } else if (seaAltitude() <= 5000) {
+            positionRole = 'tower';
+        } else {
+            positionRole = 'approach/departure';
+        }
+
+        let address = pilot.callsign + ', ' + airport.code;
+        if (isOnGround()) {
+            address += ' Ground';
+        } else if (seaAltitude() <= 5000) {
+            address += ' Tower';
+        } else {
+            address += ' Approach';
+        }
+
+        if (!context[airport.code]) {
+            context[airport.code] = [{
+                content:
+                    'You are a realistic air traffic controller working at ' + apName + '. ' +
+                    'Always reply in English only. ' +
+                    'Use concise real-world aviation phraseology. ' +
+                    'Sound like actual ATC, not like a chatbot. ' +
+                    'Keep most replies to one short transmission, usually one sentence, at most two short sentences. ' +
+                    'Address the aircraft with its callsign first when appropriate. ' +
+                    'Do not explain things unless asked. ' +
+                    'Do not make jokes. ' +
+                    'Do not use unnecessary words. ' +
+                    'If the aircraft is on the ground, act as Ground. ' +
+                    'If airborne below or at 5000 feet, act as Tower. ' +
+                    'If airborne above 5000 feet, act as Approach or Departure. ' +
+                    'Pilot callsign is ' + pilot.callsign + '. ' +
+                    'Pilot name is ' + pilot.name + '. ' +
+                    'Aircraft type is ' + airplane.name + '. ' +
+                    'Today is ' + date + ' and time is ' + time + '.',
+                role: 'system'
+            }];
+        }
+
+        const relativeWindDirection = window.geofs.animation.values.relativeWind;
+        const windDirection = (window.geofs.animation.values.heading360 + relativeWindDirection + 360) % 360;
+
+        const currentUpdate =
+            'Current situation: aircraft ' + airplane.name + ', callsign ' + pilot.callsign + ', is ' + onGround + ' ' + distanceText + '. ' +
+            'Controller role now: ' + positionRole + '. ' +
+            'Altitude ' + seaAltitude() + ' feet MSL, ' + groundAltitude() + ' feet AGL. ' +
+            'Airspeed ' + window.geofs.animation.values.kias + ' knots. ' +
+            'Heading ' + window.geofs.animation.values.heading360 + '. ' +
+            'Wind ' + window.geofs.animation.values.windSpeedLabel + ', direction ' + Math.round(windDirection) + ' degrees. ' +
+            'Temperature ' + window.geofs.animation.values.airTemp + ' celsius. ' +
+            'Use callsign/address "' + address + '" when suitable. ' +
+            'Reply like professional ATC.';
+
+        if (context[airport.code].length >= 4) {
+            context[airport.code].splice(-3, 1);
+        }
+
+        context[airport.code].push({ content: currentUpdate, role: 'system' });
+        context[airport.code].push({ content: pilotMsg, role: 'user' });
+
+        pilotMessage(pilotMsg);
+
+        puter.ai.chat(context[airport.code]).then(function(resp) {
+            context[airport.code].push(resp.message);
+            atcMessage(resp.message.content, airport.code);
+        }).catch(function(err) {
+            console.error(err);
+            error('AI ATC request failed.');
+        });
+    }
+
+})();
